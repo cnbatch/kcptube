@@ -19,6 +19,8 @@
 name="kcptube"
 rcvar="${name}_enable"
 
+load_rc_config "$name"
+
 eval ": \${${name}_enable:=\"NO\"}"
 eval ": \${${name}_config:=\"/usr/local/etc/${name}/config.conf\"}"
 
@@ -39,5 +41,4 @@ kcptube_start()
 	/usr/sbin/daemon -c -p ${pidfile} ${procname} ${configfile} > /dev/null 2>&1
 }
 
-load_rc_config "$name"
 run_rc_command "$1"

@@ -1535,3 +1535,94 @@ void udp_client::handle_receive(std::unique_ptr<uint8_t[]> buffer_cache, const a
 	//	break;
 	//}
 }
+
+void fec_control_data::fec_snd_append(const uint8_t *data, size_t data_size)
+{
+	if (data == nullptr || data_size == 0)
+		return;
+	fec_snd_cache.insert(fec_snd_cache.end(), data, data + data_size);
+	fec_snd_packet_sizes.emplace_back(data_size);
+}
+
+void fec_control_data::fec_snd_clear()
+{
+	fec_snd_cache.clear();
+	fec_snd_packet_sizes.clear();
+}
+
+fec_rcv_group *fec_control_data::fec_rcv_insert(uint32_t fec_sn, uint8_t fec_sub_sn, const uint8_t *fec_data_ptr, size_t fec_data_size, uint8_t max_fec_data_count, uint16_t total_fec_count)
+{
+	if (fec_sub_sn >= total_fec_count || max_fec_data_count == 0 || fec_data_ptr == nullptr)
+		return nullptr;
+
+	if (!fec_rcv_initialized)
+	{
+		fec_rcv_initialized = true;
+		fec_rcv_latest_sn = fec_sn;
+		fec_rcv_group &slot = fec_rcv_cache[fec_sn % gbv_fec_rcv_window_size];
+		slot.reset(fec_sn, total_fec_count);
+	}
+	else
+	{
+		if (int64_t diff = (int64_t)fec_sn - (int64_t)fec_rcv_latest_sn; diff > 0)
+		{
+			for (fec_rcv_group &slot : fec_rcv_cache)
+			{
+				if (slot.active && (int64_t)fec_sn - (int64_t)slot.sn > gbv_fec_waits)
+					slot.active = false;
+			}
+			fec_rcv_latest_sn = fec_sn;
+		}
+		else if ((int64_t)fec_rcv_latest_sn - (int64_t)fec_sn > gbv_fec_waits)
+		{
+			return nullptr;
+		}
+	}
+
+	fec_rcv_group &slot = fec_rcv_cache[fec_sn % gbv_fec_rcv_window_size];
+	if (!slot.active || slot.sn != fec_sn)
+		slot.reset(fec_sn, total_fec_count);
+
+	if (slot.restored || slot.received_flags[fec_sub_sn] != 0)
+		return &slot;
+
+	std::vector<uint8_t> &target_vec = slot.shares[fec_sub_sn];
+	if (fec_sub_sn < max_fec_data_count)
+	{
+		size_t packed_size = constant_values::fec_container_header + fec_data_size;
+		target_vec.resize(packed_size);
+		fec_container *fec_packet = (fec_container *)target_vec.data();
+		fec_packet->data_length = htons((uint16_t)fec_data_size);
+		if (fec_data_size > 0)
+			std::copy_n(fec_data_ptr, fec_data_size, fec_packet->data);
+		slot.max_share_size = std::max(slot.max_share_size, packed_size);
+		slot.original_received_count++;
+	}
+	else
+	{
+		target_vec.resize(fec_data_size);
+		if (fec_data_size > 0)
+			std::copy_n(fec_data_ptr, fec_data_size, target_vec.data());
+		slot.max_share_size = std::max(slot.max_share_size, fec_data_size);
+	}
+
+	slot.received_flags[fec_sub_sn] = 1;
+	slot.received_count++;
+	return &slot;
+}
+
+std::pair<std::map<size_t, const uint8_t *>, size_t> fec_rcv_prepare_decode(fec_rcv_group &group)
+{
+	size_t align_length = group.max_share_size;
+	std::map<size_t, const uint8_t *> array_data;
+	for (size_t i = 0; i < group.shares.size(); ++i)
+	{
+		if (group.received_flags[i] == 0)
+			continue;
+		if (group.shares[i].size() < align_length)
+			group.shares[i].resize(align_length, 0);
+		array_data.emplace(i, group.shares[i].data());
+	}
+	return { std::move(array_data), align_length };
+}
+

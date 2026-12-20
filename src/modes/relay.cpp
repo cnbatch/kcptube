@@ -214,15 +214,16 @@ void relay_mode::udp_listener_incoming_unpack(std::unique_ptr<uint8_t[]> data, s
 	std::shared_ptr<kcp_mappings> kcp_mappings_ptr;
 	std::shared_ptr<KCP::KCP> kcp_ptr_ingress;
 	std::shared_ptr<KCP::KCP> kcp_ptr_egress;
-	std::pair<std::unique_ptr<uint8_t[]>, size_t> original_data;
 	uint32_t fec_sn = 0;
 	uint8_t fec_sub_sn = 0;
+	uint8_t max_fec_data_count = current_settings.ingress->fec_original_packet_count;
+	uint16_t total_fec_count = (uint16_t)max_fec_data_count + (uint16_t)current_settings.ingress->fec_redundant_packet_count;
 	if (fecc_ingress != nullptr)
 	{
 		auto [packet_header, kcp_data_ptr, kcp_data_size] = packet::unpack_fec(data.get(), plain_size);
 		fec_sn = packet_header.sn;
 		fec_sub_sn = packet_header.sub_sn;
-		if (packet_header.sub_sn >= current_settings.ingress->fec_original_packet_count)
+		if (packet_header.sub_sn >= max_fec_data_count)
 		{
 			auto [packet_header_redundant, redundant_data_ptr, redundant_data_size] = packet::unpack_fec_redundant(data.get(), plain_size);
 			std::shared_lock locker_id_map_to_both_sides{ mutex_id_map_to_both_sides };
@@ -235,12 +236,12 @@ void relay_mode::udp_listener_incoming_unpack(std::unique_ptr<uint8_t[]> data, s
 			if (kcp_mappings_ptr == nullptr)
 				return;
 
-			original_data.first = std::make_unique_for_overwrite<uint8_t[]>(redundant_data_size);
-			original_data.second = redundant_data_size;
-			std::copy_n(redundant_data_ptr, redundant_data_size, original_data.first.get());
+			kcp_ptr_ingress = kcp_mappings_ptr->ingress_kcp;
+			kcp_ptr_egress = kcp_mappings_ptr->egress_kcp;
+
 			std::unique_lock fec_locker{ kcp_mappings_ptr->fec_ingress_control.mutex_fec_rcv };
-			kcp_mappings_ptr->fec_ingress_control.fec_rcv_cache[fec_sn][fec_sub_sn] = std::move(original_data);
-			auto [recovered, restored_count] = fec_find_missings(kcp_mappings_ptr->ingress_kcp.get(), kcp_mappings_ptr->fec_egress_control, fec_sn, current_settings.ingress->fec_original_packet_count);
+			kcp_mappings_ptr->fec_ingress_control.fec_rcv_insert(fec_sn, fec_sub_sn, redundant_data_ptr, redundant_data_size, max_fec_data_count, total_fec_count);
+			auto [recovered, restored_count] = fec_find_missings(kcp_mappings_ptr->ingress_kcp.get(), kcp_mappings_ptr->fec_ingress_control, fec_sn, max_fec_data_count);
 			if (!recovered)
 				return;
 			fec_locker.unlock();
@@ -252,9 +253,6 @@ void relay_mode::udp_listener_incoming_unpack(std::unique_ptr<uint8_t[]> data, s
 		{
 			data_ptr = kcp_data_ptr;
 			packet_data_size = kcp_data_size;
-			original_data.first = std::make_unique_for_overwrite<uint8_t[]>(kcp_data_size);
-			original_data.second = kcp_data_size;
-			std::copy_n(kcp_data_ptr, kcp_data_size, original_data.first.get());
 		}
 	}
 
@@ -293,8 +291,8 @@ void relay_mode::udp_listener_incoming_unpack(std::unique_ptr<uint8_t[]> data, s
 		if (fecc_ingress != nullptr)
 		{
 			std::unique_lock fec_locker{ kcp_mappings_ptr->fec_ingress_control.mutex_fec_rcv };
-			kcp_mappings_ptr->fec_ingress_control.fec_rcv_cache[fec_sn][fec_sub_sn] = std::move(original_data);
-			auto [recovered, restored_count] = fec_find_missings(kcp_ptr_ingress.get(), kcp_mappings_ptr->fec_egress_control, fec_sn, current_settings.ingress->fec_original_packet_count);
+			kcp_mappings_ptr->fec_ingress_control.fec_rcv_insert(fec_sn, fec_sub_sn, data_ptr, packet_data_size, max_fec_data_count, total_fec_count);
+			auto [recovered, restored_count] = fec_find_missings(kcp_ptr_ingress.get(), kcp_mappings_ptr->fec_ingress_control, fec_sn, max_fec_data_count);
 			fec_locker.unlock();
 			listener_status_counters.fec_recovery_count += restored_count;
 		}
@@ -617,31 +615,29 @@ void relay_mode::udp_forwarder_incoming_unpack(std::shared_ptr<KCP::KCP> kcp_ptr
 
 	uint32_t conv = 0;
 	kcp_mappings *kcp_mappings_ptr = nullptr;
-	std::pair<std::unique_ptr<uint8_t[]>, size_t> original_data;
 	uint32_t fec_sn = 0;
 	uint8_t fec_sub_sn = 0;
 	std::shared_ptr<KCP::KCP> verified_kcp_ptr;
+	uint8_t max_fec_data_count = current_settings.egress->fec_original_packet_count;
+	uint16_t total_fec_count = (uint16_t)max_fec_data_count + (uint16_t)current_settings.egress->fec_redundant_packet_count;
 	if (fecc_egress != nullptr)
 	{
 		auto [packet_header, kcp_data_ptr, kcp_data_size] = packet::unpack_fec(data.get(), plain_size);
 		fec_sn = packet_header.sn;
 		fec_sub_sn = packet_header.sub_sn;
-		if (packet_header.sub_sn >= current_settings.egress->fec_original_packet_count)
+		if (packet_header.sub_sn >= max_fec_data_count)
 		{
 			auto [packet_header_redundant, redundant_data_ptr, redundant_data_size] = packet::unpack_fec_redundant(data.get(), plain_size);
 			verified_kcp_ptr = verify_kcp_conv(kcp_ptr, packet_header_redundant.kcp_conv);
 			if (verified_kcp_ptr == nullptr)
 				return;
 			kcp_ptr = verified_kcp_ptr;
-			kcp_mappings *kcp_mappings_ptr = (kcp_mappings *)kcp_ptr->GetUserData();
+			kcp_mappings_ptr = (kcp_mappings *)kcp_ptr->GetUserData();
 			if (kcp_mappings_ptr == nullptr)
 				return;
-			original_data.first = std::make_unique_for_overwrite<uint8_t[]>(redundant_data_size);
-			original_data.second = redundant_data_size;
-			std::copy_n(redundant_data_ptr, redundant_data_size, original_data.first.get());
 			std::unique_lock fec_locker{ kcp_mappings_ptr->fec_egress_control.mutex_fec_rcv };
-			kcp_mappings_ptr->fec_egress_control.fec_rcv_cache[fec_sn][fec_sub_sn] = std::move(original_data);
-			auto [recovered, restored_count] = fec_find_missings(kcp_ptr.get(), kcp_mappings_ptr->fec_egress_control, fec_sn, current_settings.egress->fec_original_packet_count);
+			kcp_mappings_ptr->fec_egress_control.fec_rcv_insert(fec_sn, fec_sub_sn, redundant_data_ptr, redundant_data_size, max_fec_data_count, total_fec_count);
+			auto [recovered, restored_count] = fec_find_missings(kcp_ptr.get(), kcp_mappings_ptr->fec_egress_control, fec_sn, max_fec_data_count);
 			fec_locker.unlock();
 			forwarder_status_counters.fec_recovery_count += restored_count;
 			data_ptr = nullptr;
@@ -651,9 +647,6 @@ void relay_mode::udp_forwarder_incoming_unpack(std::shared_ptr<KCP::KCP> kcp_ptr
 		{
 			data_ptr = kcp_data_ptr;
 			packet_data_size = kcp_data_size;
-			original_data.first = std::make_unique_for_overwrite<uint8_t[]>(kcp_data_size);
-			original_data.second = kcp_data_size;
-			std::copy_n(kcp_data_ptr, kcp_data_size, original_data.first.get());
 	
 			conv = KCP::KCP::GetConv(data_ptr);
 			verified_kcp_ptr = verify_kcp_conv(kcp_ptr, conv);
@@ -664,8 +657,8 @@ void relay_mode::udp_forwarder_incoming_unpack(std::shared_ptr<KCP::KCP> kcp_ptr
 			if (kcp_mappings_ptr == nullptr)
 				return;
 			std::unique_lock fec_locker{ kcp_mappings_ptr->fec_egress_control.mutex_fec_rcv };
-			kcp_mappings_ptr->fec_egress_control.fec_rcv_cache[fec_sn][fec_sub_sn] = std::move(original_data);
-			auto [recovered, restored_count] = fec_find_missings(kcp_ptr.get(), kcp_mappings_ptr->fec_egress_control, fec_sn, current_settings.egress->fec_original_packet_count);
+			kcp_mappings_ptr->fec_egress_control.fec_rcv_insert(fec_sn, fec_sub_sn, data_ptr, packet_data_size, max_fec_data_count, total_fec_count);
+			auto [recovered, restored_count] = fec_find_missings(kcp_ptr.get(), kcp_mappings_ptr->fec_egress_control, fec_sn, max_fec_data_count);
 			fec_locker.unlock();
 			forwarder_status_counters.fec_recovery_count += restored_count;
 		}
@@ -1381,37 +1374,32 @@ std::pair<bool, size_t> relay_mode::fec_find_missings(KCP::KCP *kcp_ptr, fec_con
 {
 	bool recovered = false;
 	size_t restored_count = 0;
-	for (auto iter = fec_controllor.fec_rcv_cache.begin(), next_iter = iter; iter != fec_controllor.fec_rcv_cache.end(); iter = next_iter)
+	if (!fec_controllor.fec_rcv_initialized)
+		return { recovered, restored_count };
+
+	for (uint32_t offset = gbv_fec_waits + 1; offset > 0; --offset)
 	{
-		++next_iter;
-		auto sn = iter->first;
-		auto &mapped_data = iter->second;
-		if (mapped_data.size() < max_fec_data_count)
+		uint32_t sn = fec_controllor.fec_rcv_latest_sn - (offset - 1);
+		fec_rcv_group &group = fec_controllor.fec_rcv_cache[sn % gbv_fec_rcv_window_size];
+		if (!group.active || group.sn != sn || group.restored)
+			continue;
+
+		if (group.received_count < max_fec_data_count)
+			continue;
+
+		if (group.original_received_count == max_fec_data_count)
 		{
-			if (fec_sn - sn > gbv_fec_waits)
-			{
-				fec_controllor.fec_rcv_cache.erase(iter);
-				if (auto rcv_sn_iter = fec_controllor.fec_rcv_restored.find(sn);
-					rcv_sn_iter != fec_controllor.fec_rcv_restored.end())
-					fec_controllor.fec_rcv_restored.erase(rcv_sn_iter);
-			}
+			group.restored = true;
 			continue;
 		}
-		if (auto rcv_sn_iter = fec_controllor.fec_rcv_restored.find(sn); rcv_sn_iter != fec_controllor.fec_rcv_restored.end())
-		{
-			if (fec_sn - sn > gbv_fec_waits)
-			{
-				fec_controllor.fec_rcv_cache.erase(iter);
-				fec_controllor.fec_rcv_restored.erase(rcv_sn_iter);
-			}
-			continue;
-		}
-		auto [recv_data, fec_align_length] = compact_into_container(mapped_data, max_fec_data_count);
-		auto array_data = mapped_pair_to_mapped_pointer(recv_data);
+
+		auto [array_data, fec_align_length] = fec_rcv_prepare_decode(group);
 		auto decoder_fn_skip = [](size_t, const uint8_t *, size_t) {};
 		auto decoder_fn_invoke = [&](size_t index, const uint8_t bits[], size_t length)
 			{
 				auto [missed_data_ptr, missed_data_size] = extract_from_container(bits);
+				if (missed_data_size == 0 || length < constant_values::fec_container_header || missed_data_size > length - constant_values::fec_container_header)
+					return;
 				kcp_ptr->Input((const char *)missed_data_ptr, (long)missed_data_size);
 				restored_count++;
 			};
@@ -1419,10 +1407,10 @@ std::pair<bool, size_t> relay_mode::fec_find_missings(KCP::KCP *kcp_ptr, fec_con
 		Botan::ZFEC::output_cb_t decoder_cb_fn[2] = { decoder_fn_skip, decoder_fn_invoke };
 		auto decoder_fn = [&](size_t index, const uint8_t bits[], size_t length)
 			{
-				int invoke_at = int(!mapped_data.contains((uint16_t)index));
+				int invoke_at = int(index < max_fec_data_count && group.received_flags[index] == 0);
 				decoder_cb_fn[invoke_at](index, bits, length);
 			};
-				
+
 		try
 		{
 			fec_controllor.fecc->decode_shares(array_data, fec_align_length, decoder_fn);
@@ -1434,7 +1422,7 @@ std::pair<bool, size_t> relay_mode::fec_find_missings(KCP::KCP *kcp_ptr, fec_con
 			print_message_to_file(error_message, current_settings.log_messages);
 		}
 
-		fec_controllor.fec_rcv_restored.insert(sn);
+		group.restored = true;
 		recovered = true;
 	}
 	return { recovered, restored_count };
@@ -1456,12 +1444,12 @@ void relay_mode::fec_maker_via_listener(kcp_mappings *kcp_mappings_ptr, std::uni
 		return;
 	}
 
-	fec_controllor.fec_snd_cache.emplace_back(clone_into_pair(input_data, data_size));
+	fec_controllor.fec_snd_append(input_data, data_size);
 	data_sender_via_listener(kcp_mappings_ptr, std::move(new_buffer), fec_data_buffer_size);
 
-	if (fec_controllor.fec_snd_cache.size() == current_settings.ingress->fec_original_packet_count)
+	if (fec_controllor.fec_snd_packet_sizes.size() == current_settings.ingress->fec_original_packet_count)
 	{
-		auto [array_data, fec_align_length, total_size] = compact_into_container(fec_controllor.fec_snd_cache);
+		auto [fec_align_length, total_size] = compact_into_container(fec_controllor.fec_snd_cache, fec_controllor.fec_snd_packet_sizes, fec_controllor.fec_snd_aligned_cache);
 		auto encoder_fn_skip = [](size_t, const uint8_t *, size_t) {};
 		auto encoder_fn_invoke = [&](size_t share, const uint8_t bits[], size_t length)
 			{
@@ -1473,11 +1461,11 @@ void relay_mode::fec_maker_via_listener(kcp_mappings *kcp_mappings_ptr, std::uni
 		Botan::ZFEC::output_cb_t encoder_cb_fn[2] = { encoder_fn_skip, encoder_fn_invoke };
 		auto encoder_fn = [&](size_t share, const uint8_t bits[], size_t length)
 			{
-				int invoke_at = int(share >= current_settings.fec_original_packet_count);
+				int invoke_at = int(share >= current_settings.ingress->fec_original_packet_count);
 				encoder_cb_fn[invoke_at](share, bits, length);
 			};
-		fec_controllor.fecc->encode(array_data.get(), total_size, encoder_fn);
-		fec_controllor.fec_snd_cache.clear();
+		fec_controllor.fecc->encode(fec_controllor.fec_snd_aligned_cache.data(), total_size, encoder_fn);
+		fec_controllor.fec_snd_clear();
 		fec_controllor.fec_snd_sub_sn.store(0);
 		fec_controllor.fec_snd_sn++;
 	}
@@ -1500,12 +1488,12 @@ void relay_mode::fec_maker_via_forwarder(kcp_mappings *kcp_mappings_ptr, std::un
 		return;
 	}
 
-	fec_controllor.fec_snd_cache.emplace_back(clone_into_pair(input_data, data_size));
+	fec_controllor.fec_snd_append(input_data, data_size);
 	data_sender_via_forwarder(kcp_mappings_ptr, std::move(new_buffer), fec_data_buffer_size);
 
-	if (fec_controllor.fec_snd_cache.size() == current_settings.egress->fec_original_packet_count)
+	if (fec_controllor.fec_snd_packet_sizes.size() == current_settings.egress->fec_original_packet_count)
 	{
-		auto [array_data, fec_align_length, total_size] = compact_into_container(fec_controllor.fec_snd_cache);
+		auto [fec_align_length, total_size] = compact_into_container(fec_controllor.fec_snd_cache, fec_controllor.fec_snd_packet_sizes, fec_controllor.fec_snd_aligned_cache);
 		auto encoder_fn_skip = [](size_t, const uint8_t *, size_t) {};
 		auto encoder_fn_invoke = [&](size_t share, const uint8_t bits[], size_t length)
 			{
@@ -1517,11 +1505,11 @@ void relay_mode::fec_maker_via_forwarder(kcp_mappings *kcp_mappings_ptr, std::un
 		Botan::ZFEC::output_cb_t encoder_cb_fn[2] = { encoder_fn_skip, encoder_fn_invoke };
 		auto encoder_fn = [&](size_t share, const uint8_t bits[], size_t length)
 			{
-				int invoke_at = int(share >= current_settings.fec_original_packet_count);
+				int invoke_at = int(share >= current_settings.egress->fec_original_packet_count);
 				encoder_cb_fn[invoke_at](share, bits, length);
 			};
-		fec_controllor.fecc->encode(array_data.get(), total_size, encoder_fn);
-		fec_controllor.fec_snd_cache.clear();
+		fec_controllor.fecc->encode(fec_controllor.fec_snd_aligned_cache.data(), total_size, encoder_fn);
+		fec_controllor.fec_snd_clear();
 		fec_controllor.fec_snd_sub_sn.store(0);
 		fec_controllor.fec_snd_sn++;
 	}
